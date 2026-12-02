@@ -6,9 +6,11 @@
  */
 
 import type {
+  Assignment,
   BuildingFrameProfile,
   FloorSegment,
   HeightBand,
+  HoistUnitSetting,
   RentalParams,
   WinterCuring,
 } from "../types";
@@ -216,31 +218,38 @@ export function resolveWinterCuring(
 }
 
 /**
- * 호이스트 설치높이 — 동별 층고 구간에서 나온다.
+ * 호이스트 설치높이 — **호기별** 운행 구간과 층고 구간에서 나온다.
  *
  *   설치높이 = 지층 + Σ(구간 층수 × 층고) + 연장   (올림)
  *
  * 층고가 나뉘는 자리는 현장마다 다르다 — `1층만 높은` 동도 있고 `1~3F 가 같이 높은`
  * 동도 있다. 그래서 세 칸(1층·기준층·최상층)으로 고정하지 않고 **구간 목록**으로 받는다.
- * 층수는 이 동의 지상층수에서, 연장은 표준값에서 자동으로 나오므로 입력받지 않는다.
+ *
+ * 운행 구간도 호기마다 다르다 — 같은 동의 두 대 중 한 대는 1층부터, 한 대는 지하 1층부터
+ * 가고, 한 대는 최상층까지 가는데 다른 한 대는 중간층에서 끝난다. 그래서 `시작층 ~ 최상
+ * 운행층` 을 호기별로 받고, 구간은 그 시작층부터 차례로 쌓는다.
  *
  * 화면과 엑셀이 **같은 값을 쓰도록** 계산을 여기 한 곳에 둔다.
  */
 export interface ResolvedBand {
-  /** 시작 지상층 */
+  /** 시작층 (지하는 음수) */
   from: number;
-  /** 끝 지상층 */
+  /** 끝층 (지하는 음수) */
   to: number;
-  /** 층수 = to − from + 1 */
+  /** 층수 — 0층은 없으므로 B1~1F 는 2개 층이다 */
   count: number;
   height: number;
-  /** "1~3F" · "25F" */
+  /** "1~3F" · "25F" · "B1" · "B2~B1" */
   label: string;
 }
 
 export interface HoistHeight {
   base: number;
   extend: number;
+  /** 운행 시작층 (1 = 1층, -1 = B1) */
+  startFloor: number;
+  /** 운행 최상층 (지상) */
+  topFloor: number;
   bands: ResolvedBand[];
   /** 합계 (m) */
   total: number;
@@ -250,7 +259,7 @@ export interface HoistHeight {
   baseMissing: boolean;
   /**
    * 회사 양식의 `1층 | 기준층 | 최상층` 세 칸에 그대로 들어가는 모양인가.
-   * 3구간이고 첫 구간이 1층 하나, 마지막 구간이 최상층 하나일 때만 그렇다.
+   * 1층부터 운행하고, 3구간이고, 첫 구간이 1층 하나·마지막 구간이 최상 운행층 하나일 때만 그렇다.
    * 아니면 양식의 보조 칸은 비우고 합계 수식만 넣는다(값이 어긋나는 것보다 낫다).
    */
   simple: { first: number; typical: number; typicalCount: number; top: number } | null;
@@ -260,69 +269,152 @@ export interface HoistHeight {
   describe: string;
 }
 
-/** 저장된 구간을 이 동의 층수에 맞게 정리한다 — 겹침·구멍 없이 1층부터 최상층까지 */
+/** 층 이름 — 지하는 "B1", 지상은 "3F" */
+export function hoistFloorName(floor: number): string {
+  return floor < 0 ? `B${Math.abs(floor)}` : `${floor}F`;
+}
+
+/** 구간 이름 — "25F" · "1~3F" · "B2~B1" · "B1~3F" */
+export function hoistRangeLabel(from: number, to: number): string {
+  if (from === to) return hoistFloorName(to);
+  if (from > 0) return `${from}~${to}F`;
+  return `${hoistFloorName(from)}~${hoistFloorName(to)}`;
+}
+
+/**
+ * 층 번호 → 이어진 순번. 건물에 0층이 없어 B1(-1) 다음이 1F 라서,
+ * 층수를 셀 때는 지상을 한 칸 당긴 순번으로 바꿔 뺀다.
+ */
+const floorIdx = (floor: number) => (floor < 0 ? floor : floor - 1);
+const idxFloor = (idx: number) => (idx < 0 ? idx : idx + 1);
+
+/** 두 층 사이의 층수 (양 끝 포함) */
+export function hoistFloorCount(from: number, to: number): number {
+  return floorIdx(to) - floorIdx(from) + 1;
+}
+
+/** 호기 × 동 한 쌍의 호이스트 설정을 찾는다 (없으면 undefined → 동의 값·기본값) */
+export function hoistSettingOf(
+  assignments: Assignment[],
+  unitId: string,
+  buildingId: string,
+): HoistUnitSetting | undefined {
+  return (
+    assignments.find((a) => a.unitId === unitId && a.buildingId === buildingId)?.hoist ?? undefined
+  );
+}
+
+/**
+ * 운행 구간 — 시작층과 최상 운행층을 이 동의 층수 안으로 맞춘다.
+ * 층수를 줄인 뒤에도 옛 값이 남아 있을 수 있어, 쓰는 쪽이 아니라 여기서 한 번에 자른다.
+ */
+export function resolveHoistRange(
+  b: BuildingFrameProfile,
+  setting?: HoistUnitSetting | null,
+): { startFloor: number; topFloor: number } {
+  const above = Math.max(1, b.aboveFloors);
+  const below = Math.max(0, b.belowFloors);
+  let start = Math.round(setting?.startFloor ?? 1);
+  if (!Number.isFinite(start) || start === 0) start = 1;
+  start = Math.max(-below, Math.min(above, start));
+  if (start === 0) start = 1; // 지하가 없는 동에 지하 시작이 남아 있던 경우
+  let top = Math.round(setting?.topFloor ?? above);
+  if (!Number.isFinite(top)) top = above;
+  top = Math.max(Math.max(1, start), Math.min(above, top));
+  return { startFloor: start, topFloor: top };
+}
+
+/** 구간을 정하지 않았을 때의 기본형 — 지하 / 1층 / 기준층 / 최상층 */
+function defaultBands(
+  b: BuildingFrameProfile,
+  params: RentalParams,
+  start: number,
+  top: number,
+): HeightBand[] {
+  const d = params.hc.floorHeight;
+  type Kind = "basement" | "first" | "typical" | "top";
+  const kindOf = (floor: number): Kind =>
+    floor < 0
+      ? "basement"
+      : floor === 1
+        ? "first"
+        : // 최상층 층고는 **그 동의 진짜 최상층**에만 쓴다. 중간층에서 끝나는 호기의
+          // 마지막 층은 기준층이다.
+          floor === b.aboveFloors
+          ? "top"
+          : "typical";
+  const heightOf: Record<Kind, number> = {
+    basement: d.basement ?? d.first,
+    first: d.first,
+    typical: d.typical,
+    top: d.top,
+  };
+
+  const out: Array<{ kind: Kind; to: number }> = [];
+  for (let i = floorIdx(start); i <= floorIdx(top); i += 1) {
+    const floor = idxFloor(i);
+    const kind = kindOf(floor);
+    const last = out[out.length - 1];
+    if (last && last.kind === kind) last.to = floor;
+    else out.push({ kind, to: floor });
+  }
+  return out.map((x, i) => ({
+    upTo: i === out.length - 1 ? null : x.to,
+    height: heightOf[x.kind],
+  }));
+}
+
+/** 저장된 구간을 운행 구간에 맞게 정리한다 — 겹침·구멍 없이 시작층부터 최상 운행층까지 */
 export function resolveBands(
   b: BuildingFrameProfile,
   params: RentalParams,
+  setting?: HoistUnitSetting | null,
 ): ResolvedBand[] {
-  const above = Math.max(0, b.aboveFloors);
-  if (above <= 0) return [];
-  const d = params.hc.floorHeight;
+  if (b.aboveFloors <= 0) return [];
+  const { startFloor: start, topFloor: top } = resolveHoistRange(b, setting);
 
+  // 호기에 적은 값이 우선, 손대지 않았으면(undefined) 동에 적어 둔 옛 값을 물려받는다
+  const saved = setting?.heightBands !== undefined ? setting.heightBands : b.hoistHeightBands;
   const raw: HeightBand[] =
-    b.hoistHeightBands && b.hoistHeightBands.length > 0
-      ? b.hoistHeightBands
-      : // 기본형 — 1층 / 기준층 / 최상층
-        above >= 3
-        ? [
-            { upTo: 1, height: d.first },
-            { upTo: above - 1, height: d.typical },
-            { upTo: null, height: d.top },
-          ]
-        : above === 2
-          ? [
-              { upTo: 1, height: d.first },
-              { upTo: null, height: d.top },
-            ]
-          : [{ upTo: null, height: d.top }];
+    saved && saved.length > 0 ? saved : defaultBands(b, params, start, top);
 
   const out: ResolvedBand[] = [];
-  let from = 1;
+  const topIdx = floorIdx(top);
+  let fromIdx = floorIdx(start);
   raw.forEach((band, i) => {
-    if (from > above) return;
+    if (fromIdx > topIdx) return;
     const isLast = i === raw.length - 1;
-    // 마지막 구간은 항상 최상층까지다. 중간 구간이 최상층을 넘으면 거기서 자른다.
-    const to = isLast ? above : Math.min(above, Math.max(from, band.upTo ?? above));
+    // 마지막 구간은 항상 최상 운행층까지다. 중간 구간이 그 층을 넘으면 거기서 자른다.
+    const wantIdx = band.upTo === null || band.upTo === 0 ? topIdx : floorIdx(band.upTo);
+    const toIdx = isLast ? topIdx : Math.min(topIdx, Math.max(fromIdx, wantIdx));
+    const from = idxFloor(fromIdx);
+    const to = idxFloor(toIdx);
     out.push({
       from,
       to,
-      count: to - from + 1,
+      count: toIdx - fromIdx + 1,
       height: band.height,
-      label: from === to ? `${to}F` : `${from}~${to}F`,
+      label: hoistRangeLabel(from, to),
     });
-    from = to + 1;
+    fromIdx = toIdx + 1;
   });
-  // 구간이 모자라 최상층까지 못 채웠으면 마지막 층고로 메운다
-  if (from <= above && out.length > 0) {
-    const last = out[out.length - 1];
-    last.to = above;
-    last.count = above - last.from + 1;
-    last.label = last.from === above ? `${above}F` : `${last.from}~${above}F`;
-  }
   return out;
 }
 
 export function resolveHoistHeight(
   b: BuildingFrameProfile,
   params: RentalParams,
+  setting?: HoistUnitSetting | null,
 ): HoistHeight {
-  const bands = resolveBands(b, params);
-  const base = b.hoistBaseHeight ?? 0;
+  const { startFloor, topFloor } = resolveHoistRange(b, setting);
+  const bands = resolveBands(b, params, setting);
+  const savedBase = setting?.baseHeight !== undefined ? setting.baseHeight : b.hoistBaseHeight;
+  const base = savedBase ?? 0;
   const extend = params.hc.extendHeight;
   const total = base + bands.reduce((a, x) => a + x.height * x.count, 0) + extend;
 
   const simple =
-    bands.length === 3 && bands[0].count === 1 && bands[2].count === 1
+    startFloor === 1 && bands.length === 3 && bands[0].count === 1 && bands[2].count === 1
       ? {
           first: bands[0].height,
           typical: bands[1].height,
@@ -339,10 +431,12 @@ export function resolveHoistHeight(
   return {
     base,
     extend,
+    startFloor,
+    topFloor,
     bands,
     total: Math.round(total * 100) / 100,
     installHeight: Math.ceil(total - 1e-9),
-    baseMissing: !(b.hoistBaseHeight && b.hoistBaseHeight > 0),
+    baseMissing: !(savedBase && savedBase > 0),
     simple,
     expression: [base > 0 ? String(base) : null, ...parts, String(extend)]
       .filter(Boolean)
@@ -352,18 +446,26 @@ export function resolveHoistHeight(
 }
 
 /**
- * 호이스트 운용 형태 — 층수로 갈린다.
+ * 호이스트 운용 형태 — **그 호기가 올라가는 층**으로 갈린다.
  *
  * 회사 입찰기준 개선(안, 23.8.7): **20층 이하 저속싱글 / 21층 이상 중속싱글.**
+ * 같은 동이라도 29층까지 가는 호기는 중속싱글, 15층에서 끝나는 호기는 저속싱글이라
+ * 동의 층수가 아니라 호기의 최상 운행층으로 판정한다.
+ *
  * 발주의뢰서 양식의 적용계수 표(V11:W14)에 있는 이름이라야 VLOOKUP 이 걸리므로
  * 문자열을 임의로 바꾸면 안 된다.
  *
- * 고속트윈은 층수로 갈리는 항목이 아니라(트윈은 2대) 필요한 동만 사람이 직접 고른다 —
- * 동에 `hoistOperation` 이 적혀 있으면 그 값을 그대로 쓴다.
+ * 고속트윈은 층수로 갈리는 항목이 아니라(트윈은 2대) 필요한 호기만 사람이 직접 고른다.
  */
 export const HOIST_OPERATIONS = ["저속싱글", "중속싱글", "고속트윈"] as const;
 
-export function resolveOperation(b: BuildingFrameProfile, params: RentalParams): string {
-  if (b.hoistOperation) return b.hoistOperation;
-  return b.aboveFloors <= params.hc.lowSpeedMaxFloors ? "저속싱글" : "중속싱글";
+export function resolveOperation(
+  b: BuildingFrameProfile,
+  params: RentalParams,
+  setting?: HoistUnitSetting | null,
+): string {
+  const saved = setting?.operation !== undefined ? setting.operation : b.hoistOperation;
+  if (saved) return saved;
+  const { topFloor } = resolveHoistRange(b, setting);
+  return topFloor <= params.hc.lowSpeedMaxFloors ? "저속싱글" : "중속싱글";
 }

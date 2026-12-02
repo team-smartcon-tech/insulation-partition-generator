@@ -45,6 +45,8 @@ export interface FloorHeights {
   first: number;
   typical: number;
   top: number;
+  /** 지하층 층고 — 호이스트가 지하부터 운행할 때만 쓴다. 비면 1층 층고로 채운다 */
+  basement?: number;
 }
 
 /**
@@ -55,10 +57,36 @@ export interface FloorHeights {
  * 구간은 1층부터 차례로 이어지며, 마지막 구간은 최상층까지다.
  */
 export interface HeightBand {
-  /** 이 구간의 마지막 지상층. null = 최상층까지 */
+  /**
+   * 이 구간의 마지막 층. null = 운행 최상층까지.
+   * 지상은 양수(3 = 3F), 지하는 음수(-1 = B1) — 호이스트가 지하부터 운행하는 경우가 있다.
+   */
   upTo: number | null;
   /** 층고 (m) */
   height: number;
+}
+
+/**
+ * 호이스트 **호기별** 설정 — `Assignment.hoist` 에 담는다(호기 × 동 한 쌍마다 하나).
+ *
+ * 같은 동에 2대가 서도 운행 구간이 다르다: 한 대는 1층부터, 한 대는 지하 1층부터 가고,
+ * 한 대는 29층까지 가는데(중속싱글) 다른 한 대는 15층에서 끝난다(저속싱글).
+ * 그래서 층고 구간·지층·운용 형태를 동이 아니라 호기에 붙인다.
+ *
+ * 값 규칙: `undefined` = 아직 손대지 않음(동에 적어 둔 옛 값을 물려받는다),
+ * `null` = 일부러 비움(기본값·자동 판정).
+ */
+export interface HoistUnitSetting {
+  /** 운행 시작층 — 1 = 1층(기본), -1 = B1, -2 = B2 */
+  startFloor?: number | null;
+  /** 운행 최상층(지상). 비우면 그 동의 최상층 */
+  topFloor?: number | null;
+  /** 지층 높이 (m) — 호이스트 기초에서 운행 시작층 바닥까지 */
+  baseHeight?: number | null;
+  /** 층고 구간 — 운행 시작층부터 차례로 이어진다 */
+  heightBands?: HeightBand[] | null;
+  /** 운용 형태. 비우면 운행 최상층으로 자동 판정 */
+  operation?: string | null;
 }
 
 export interface BuildingFrameProfile {
@@ -124,6 +152,8 @@ export interface EquipmentUnit {
 export interface Assignment {
   unitId: string;
   buildingId: string;
+  /** 호이스트 배정일 때만 — 이 호기가 이 동에서 운행하는 구간·층고·규격 */
+  hoist?: HoistUnitSetting | null;
 }
 
 /** 산정 파라미터 — 전부 화면에서 조정 가능하며 기본값의 출처를 주석으로 남긴다 */

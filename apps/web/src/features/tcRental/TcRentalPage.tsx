@@ -16,7 +16,9 @@ import {
   FileSpreadsheet,
   Grid3x3,
   Plus,
+  Redo2,
   RotateCcw,
+  Undo2,
   Settings2,
   Sparkles,
   Upload,
@@ -40,7 +42,7 @@ import { useLoadPlan, useSaveRevision } from "./hooks";
 import type {
   BuildingFrameProfile,
   EquipmentKind,
-  HeightBand,
+  HoistUnitSetting,
   RentalParams,
   TcRentalPlan,
 } from "./types";
@@ -86,6 +88,68 @@ const TABS: Array<{ key: TabKey; label: string; icon: typeof Grid3x3; hint: stri
   { key: "rental", label: "임대기간 산정", icon: CalendarRange, hint: "설치~해체 구간과 유휴" },
 ];
 
+/** 되돌리기로 거슬러 올라갈 수 있는 단계 수 */
+const UNDO_LIMIT = 100;
+
+/**
+ * 묶인 기준층 띠(화면의 "4F~26F")의 오른쪽 끝을 끌었을 때 — 띠 안의 층들에 늘어난 일수를
+ * 비율대로 나눠 주고, 띠 뒤의 층(최상층·옥탑)은 띠 끝이 움직인 만큼 함께 민다.
+ * 띠는 화면에만 있는 묶음이라 `firstKey`(띠의 첫 층)에서 이어지는 기준층을 다시 찾는다.
+ */
+function resizeTypicalRun(
+  b: BuildingFrameProfile,
+  firstKey: string,
+  days: number,
+): BuildingFrameProfile {
+  const isTypical = (floor: number) => floor >= 4 && floor < b.aboveFloors;
+  const from = b.segments.findIndex((s) => s.key === firstKey);
+  if (from < 0) return b;
+  let to = from;
+  while (
+    to + 1 < b.segments.length &&
+    isTypical(b.segments[to + 1].floor) &&
+    b.segments[to + 1].start &&
+    b.segments[to + 1].finish
+  ) {
+    to += 1;
+  }
+  const run = b.segments.slice(from, to + 1);
+  if (run.some((s) => !s.start || !s.finish)) return b;
+  const lens = run.map((s) => diffDays(s.start as string, s.finish as string) + 1);
+  const total = lens.reduce((a, x) => a + x, 0);
+  const target = total + days;
+  // 층마다 하루는 남긴다
+  if (target < run.length) return b;
+
+  let cursor = run[0].start as string;
+  let used = 0;
+  const scaled = run.map((s, k) => {
+    const left = run.length - 1 - k;
+    // 마지막 층이 나머지를 가져가 합이 정확히 맞는다. 앞 층은 뒤 층 몫(층당 1일)을 남긴다
+    const len =
+      left === 0
+        ? Math.max(1, target - used)
+        : Math.max(1, Math.min(target - used - left, Math.round((lens[k] * target) / total)));
+    used += len;
+    const next = { ...s, start: cursor, finish: addDays(cursor, len - 1), source: "manual" as const };
+    cursor = addDays(next.finish, 1);
+    return next;
+  });
+  const moved = diffDays(run[run.length - 1].finish as string, scaled[scaled.length - 1].finish);
+  return {
+    ...b,
+    segments: b.segments.map((s, i) => {
+      if (i < from) return s;
+      if (i <= to) return scaled[i - from];
+      return {
+        ...s,
+        start: s.start ? addDays(s.start, moved) : null,
+        finish: s.finish ? addDays(s.finish, moved) : null,
+      };
+    }),
+  };
+}
+
 export default function TcRentalPage() {
   const [plan, setPlan] = useState<TcRentalPlan | null>(null);
   const [tab, setTab] = useState<TabKey>("frame");
@@ -102,19 +166,108 @@ export default function TcRentalPage() {
   const loadPlan = useLoadPlan();
   const saveRevision = useSaveRevision();
 
+  /**
+   * 되돌리기(Ctrl+Z) 이력.
+   *
+   * 계획 문서 전체를 스냅샷으로 쌓는다 — 문서가 작고(동 수십 개) 편집 경로가 스무 가지라,
+   * 경로마다 역연산을 짜는 것보다 통째로 되돌리는 쪽이 빠뜨릴 데가 없다.
+   * 최신 계획은 ref 로도 들고 있다: 같은 틱에 편집이 두 번 들어와도 앞 편집 위에 쌓이게 하고,
+   * 이력 쌓기를 setState 업데이터 밖에서 해 StrictMode 이중 실행에 두 번 쌓이지 않게 한다.
+   */
+  const planRef = useRef<TcRentalPlan | null>(null);
+  const history = useRef<{
+    past: TcRentalPlan[];
+    future: TcRentalPlan[];
+    lastKey: string | null;
+    lastAt: number;
+  }>({ past: [], future: [], lastKey: null, lastAt: 0 });
+
+  /** 계획을 통째로 바꾼다(불러오기·초기화) — 앞 계획의 되돌리기 이력은 버린다 */
+  const replacePlan = useCallback((next: TcRentalPlan | null) => {
+    planRef.current = next;
+    history.current = { past: [], future: [], lastKey: null, lastAt: 0 };
+    setPlan(next);
+  }, []);
+
   // 초안 복원 — 원천이 아니라 안전망이다
   useEffect(() => {
     const draft = loadDraft();
-    if (draft) setPlan(draft);
-  }, []);
+    if (draft) replacePlan(draft);
+  }, [replacePlan]);
 
   useEffect(() => {
     if (plan) saveDraft(plan);
   }, [plan]);
 
-  const update = useCallback((fn: (p: TcRentalPlan) => TcRentalPlan) => {
-    setPlan((prev) => (prev ? { ...fn(prev), updatedAt: new Date().toISOString() } : prev));
+  /**
+   * 계획을 고친다. `coalesceKey` 를 주면 같은 칸을 이어서 고치는 동안(숫자·이름 타이핑)
+   * 한 번의 되돌리기로 묶는다 — 글자마다 한 단계씩 쌓이면 Ctrl+Z 를 열 번 눌러야 한다.
+   */
+  const update = useCallback(
+    (fn: (p: TcRentalPlan) => TcRentalPlan, coalesceKey?: string) => {
+      const prev = planRef.current;
+      if (!prev) return;
+      const changed = fn(prev);
+      if (changed === prev) return;
+      const h = history.current;
+      const now = Date.now();
+      const merge =
+        !!coalesceKey && h.lastKey === coalesceKey && now - h.lastAt < 1500 && h.past.length > 0;
+      if (!merge) {
+        h.past.push(prev);
+        if (h.past.length > UNDO_LIMIT) h.past.shift();
+      }
+      h.future = [];
+      h.lastKey = coalesceKey ?? null;
+      h.lastAt = now;
+      const next = { ...changed, updatedAt: new Date().toISOString() };
+      planRef.current = next;
+      setPlan(next);
+    },
+    [],
+  );
+
+  const undo = useCallback(() => {
+    const h = history.current;
+    const cur = planRef.current;
+    const prev = h.past.pop();
+    if (!prev || !cur) return;
+    h.future.push(cur);
+    h.lastKey = null;
+    planRef.current = prev;
+    setPlan(prev);
   }, []);
+
+  const redo = useCallback(() => {
+    const h = history.current;
+    const cur = planRef.current;
+    const next = h.future.pop();
+    if (!next || !cur) return;
+    h.past.push(cur);
+    h.lastKey = null;
+    planRef.current = next;
+    setPlan(next);
+  }, []);
+
+  // Ctrl+Z 되돌리기 · Ctrl+Shift+Z / Ctrl+Y 다시 실행
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const k = e.key.toLowerCase();
+      const isUndo = k === "z" && !e.shiftKey;
+      const isRedo = (k === "z" && e.shiftKey) || k === "y";
+      if (!isUndo && !isRedo) return;
+      // 프로젝트 창의 이름 입력칸은 계획 문서와 무관하다 — 브라우저 기본 동작에 맡긴다
+      if (browserOpen) return;
+      // 입력칸 안에서도 계획 단위로 되돌린다. 칸의 값이 곧 계획 값이라 브라우저 기본
+      // 되돌리기와 섞이면 둘이 어긋난다.
+      e.preventDefault();
+      if (isUndo) undo();
+      else redo();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [browserOpen, undo, redo]);
 
   // ── 파생 값 ──
   const spans = useMemo(
@@ -262,6 +415,7 @@ export default function TcRentalPage() {
         ...p,
         buildings: p.buildings.map((b) => {
           if (b.id !== buildingId) return b;
+          if (segmentKey.startsWith("TYP-")) return resizeTypicalRun(b, segmentKey.slice(4), days);
           const idx = b.segments.findIndex((s) => s.key === segmentKey);
           if (idx < 0) return b;
           const target = b.segments[idx];
@@ -328,7 +482,7 @@ export default function TcRentalPage() {
       buildingId: string,
       patch: Partial<Pick<BuildingFrameProfile, "name" | "belowFloors" | "aboveFloors">>,
     ) => {
-      update((p) => ({
+      const fn = (p: TcRentalPlan): TcRentalPlan => ({
         ...p,
         buildings: p.buildings.map((b) => {
           if (b.id !== buildingId) return b;
@@ -357,7 +511,8 @@ export default function TcRentalPage() {
             ),
           };
         }),
-      }));
+      });
+      update(fn, `building:${buildingId}:${Object.keys(patch).join(",")}`);
     },
     [update],
   );
@@ -398,22 +553,43 @@ export default function TcRentalPage() {
     [update],
   );
 
-  /** 호이스트 동별 설정 — 설치 기준층 / EV 설치완료 예정일 */
+  /** 호이스트 동별 일정 설정 — 설치 기준층 / 골조완료 후 개월 */
   const changeHoist = useCallback(
     (
       buildingId: string,
       patch: {
         hoistAnchorFloor?: number | null;
         hoistPostFrameMonths?: number | null;
-        hoistBaseHeight?: number | null;
-        hoistHeightBands?: HeightBand[] | null;
-        hoistOperation?: string | null;
       },
     ) => {
-      update((p) => ({
-        ...p,
-        buildings: p.buildings.map((b) => (b.id === buildingId ? { ...b, ...patch } : b)),
-      }));
+      update(
+        (p) => ({
+          ...p,
+          buildings: p.buildings.map((b) => (b.id === buildingId ? { ...b, ...patch } : b)),
+        }),
+        `hoist:${buildingId}:${Object.keys(patch).join(",")}`,
+      );
+    },
+    [update],
+  );
+
+  /**
+   * 호이스트 호기별 설정 — 운행 구간 · 지층 · 층고 구간 · 운용 형태.
+   * 호기 × 동 한 쌍(배정)에 붙는다. 같은 동의 두 대가 서로 다른 값을 가질 수 있다.
+   */
+  const changeUnitHoist = useCallback(
+    (unitId: string, buildingId: string, patch: HoistUnitSetting) => {
+      update(
+        (p) => ({
+          ...p,
+          assignments: p.assignments.map((a) =>
+            a.unitId === unitId && a.buildingId === buildingId
+              ? { ...a, hoist: { ...(a.hoist ?? {}), ...patch } }
+              : a,
+          ),
+        }),
+        `unitHoist:${unitId}:${buildingId}:${Object.keys(patch).join(",")}`,
+      );
     },
     [update],
   );
@@ -488,7 +664,7 @@ export default function TcRentalPage() {
   );
 
   const setParams = useCallback(
-    (next: RentalParams) => update((p) => ({ ...p, params: next })),
+    (next: RentalParams) => update((p) => ({ ...p, params: next }), "params"),
     [update],
   );
 
@@ -499,18 +675,18 @@ export default function TcRentalPage() {
       const json = JSON.parse(text) as unknown;
       const asPlan = (json as { format?: string })?.format === "smartdeck.tc-rental-plan";
       if (asPlan) {
-        setPlan(readPlanJson(json));
+        replacePlan(readPlanJson(json));
         toast.success("저장해 둔 계획을 불러왔습니다.");
         return;
       }
       const { plan: imported, notes } = importCraneInput(json);
-      setPlan(imported);
+      replacePlan(imported);
       toast.success(`${imported.buildings.length}개 동을 가져왔습니다.`);
       for (const n of notes) toast.info(n, { duration: 6000 });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "파일을 읽지 못했습니다.");
     }
-  }, []);
+  }, [replacePlan]);
 
   /**
    * 엑셀 산정표 — 회사가 쓰던 양식(타워크레인 / 건설용리프트)을 시트로 나눠 뽑는다.
@@ -718,11 +894,11 @@ export default function TcRentalPage() {
         setProject({ id: row.id, name: row.name, revNo });
         setBrowserOpen(false);
         if (loaded) {
-          setPlan({ ...loaded, params: mergeParams(loaded.params) });
+          replacePlan({ ...loaded, params: mergeParams(loaded.params) });
           toast.success(`'${row.name}' REV ${String(revNo).padStart(2, "0")} 을(를) 불러왔습니다.`);
         } else {
           // REV 가 아직 없는 새 프로젝트 — 빈 계획으로 시작한다
-          setPlan({
+          replacePlan({
             siteName: row.name,
             sourceLabel: "새 계획",
             buildings: [],
@@ -737,7 +913,7 @@ export default function TcRentalPage() {
         toast.error(err instanceof Error ? err.message : "불러오기 실패");
       }
     },
-    [loadPlan],
+    [loadPlan, replacePlan],
   );
 
   /** 현재 계획을 새 REV 로 저장 */
@@ -803,10 +979,10 @@ export default function TcRentalPage() {
 
   const resetAll = useCallback(() => {
     clearDraft();
-    setPlan(null);
+    replacePlan(null);
     setProject(null);
     setTab("frame");
-  }, []);
+  }, [replacePlan]);
 
   // ── 렌더 ──
   if (!plan) {
@@ -816,11 +992,11 @@ export default function TcRentalPage() {
           onOpenBrowser={() => setBrowserOpen(true)}
           onPickFile={() => fileRef.current?.click()}
           onSample={() => {
-            setPlan(buildSamplePlan());
+            replacePlan(buildSamplePlan());
             toast.success("예시 현장을 불러왔습니다.");
           }}
           onBlank={() =>
-            setPlan({
+            replacePlan({
               siteName: "새 현장",
               sourceLabel: "직접 입력",
               buildings: [],
@@ -869,6 +1045,22 @@ export default function TcRentalPage() {
       }
       actions={
         <div className="flex items-center gap-1.5">
+          <div className="mr-1 flex items-center">
+            <IconButton
+              title="되돌리기 (Ctrl+Z)"
+              disabled={history.current.past.length === 0}
+              onClick={undo}
+            >
+              <Undo2 className="h-[15px] w-[15px]" />
+            </IconButton>
+            <IconButton
+              title="다시 실행 (Ctrl+Shift+Z)"
+              disabled={history.current.future.length === 0}
+              onClick={redo}
+            >
+              <Redo2 className="h-[15px] w-[15px]" />
+            </IconButton>
+          </div>
           <HeaderButton icon={<FolderOpen className="h-3.5 w-3.5" />} onClick={() => setBrowserOpen(true)}>
             프로젝트
           </HeaderButton>
@@ -984,7 +1176,10 @@ export default function TcRentalPage() {
         <div className="space-y-3">
           <div className="flex items-center justify-between gap-3">
             <p className="text-[13.5px] leading-relaxed text-slate-500">
-              막대를 끌면 동 전체가 이동하고, 막대 오른쪽 끝을 끌면 그 층 기간만 바뀝니다(뒤 층은 함께 밀림).
+              막대를 끌면 동 전체가 이동하고, 막대 오른쪽 끝을 끌면 그 층(옥탑 포함) 기간만 바뀝니다(뒤 층은 함께 밀림).
+              <span className="ml-1.5 text-slate-400">
+                Shift + 옥탑 끝 = 전체 기간 신축 · Ctrl+Z 되돌리기
+              </span>
               <span className="ml-1.5 text-slate-400">빗금 = 추정 구간</span>
             </p>
             <button
@@ -1039,6 +1234,7 @@ export default function TcRentalPage() {
             onRemoveUnit={removeUnit}
             onAutoSuggest={autoSuggest}
             onChangeHoist={changeHoist}
+            onChangeUnitHoist={changeUnitHoist}
           />
         ))}
 
@@ -1070,6 +1266,32 @@ export default function TcRentalPage() {
         />
       )}
     </ToolShell>
+  );
+}
+
+/** 되돌리기·다시 실행 — 글자 없는 아이콘 단추 */
+function IconButton({
+  title,
+  disabled,
+  onClick,
+  children,
+}: {
+  title: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      title={title}
+      aria-label={title}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-[#0a63b8] disabled:text-slate-300 disabled:hover:bg-transparent"
+    >
+      {children}
+    </button>
   );
 }
 

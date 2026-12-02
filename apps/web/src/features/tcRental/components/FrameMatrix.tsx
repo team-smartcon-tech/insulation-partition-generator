@@ -249,8 +249,9 @@ export default function FrameMatrix({
   /**
    * 막대 끌어서 조정.
    *  - 막대 몸통을 끌면 그 동의 전체 일정이 통째로 이동한다.
-   *  - 첫 막대(기초) 왼쪽 손잡이는 착수일, 마지막 막대(옥탑) 오른쪽 손잡이는 완료일을 바꾼다.
-   *    둘 다 기존 [기간] 입력칸과 같은 경로(onChangeRange)로 들어가므로 사이 층은 다시 보간된다.
+   *  - 첫 막대(기초) 왼쪽 손잡이는 착수일을 바꾼다(동 전체 이동).
+   *  - 막대 오른쪽 손잡이는 그 층(묶인 기준층 띠·옥탑 포함)의 기간만 바꾸고 뒤 층을 민다.
+   *  - 마지막 막대 오른쪽 손잡이를 Shift 와 함께 끌면 전체 기간을 비율대로 신축한다.
    *
    * 픽셀 → 일수 환산은 축 전체를 기준으로 한다(순 칸은 10일/11일이 섞여 칸당 환산이 일정하지 않다).
    */
@@ -728,14 +729,16 @@ export default function FrameMatrix({
                               className="absolute inset-y-0 left-0 w-[6px] cursor-ew-resize rounded-l-[3px] bg-slate-900/0 transition-colors hover:bg-slate-900/30"
                             />
                           )}
-                          {/* 오른쪽 손잡이 — 이 층의 기간. 마지막 막대는 전체 기간 신축 */}
+                          {/* 오른쪽 손잡이 — 이 층의 기간 (마지막 막대는 Shift 로 전체 기간 신축) */}
                           <span
                             onPointerDown={(e) =>
-                              beginDrag(e, b, isLast ? "scale" : "resize", s.key)
+                              // 마지막 막대(옥탑)도 그 구간만 바꾼다. 예전에는 여기가 "전체 기간
+                              // 신축" 이라 옥탑만 늘릴 방법이 없었다 — 전체 신축은 Shift 와 함께.
+                              beginDrag(e, b, isLast && e.shiftKey ? "scale" : "resize", s.key)
                             }
                             title={
                               isLast
-                                ? "완료일 조정 — 전체 기간이 층별 비율을 유지한 채 늘고 줄어듭니다"
+                                ? `${s.label} 기간 조정 — 이 구간만 늘고 줄어듭니다\nShift 를 누르고 끌면 전체 기간이 층별 비율대로 신축됩니다`
                                 : `${s.label} 기간 조정 — 이 층만 늘리고 이후 층은 함께 밀립니다`
                             }
                             className="absolute inset-y-0 right-0 w-[6px] cursor-ew-resize rounded-r-[3px] bg-slate-900/0 transition-colors hover:bg-slate-900/30"

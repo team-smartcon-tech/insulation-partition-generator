@@ -142,6 +142,12 @@ export default function ParamsDrawer({
             <Row label="최상층" hint="" unit="m">
               <Dec value={params.hc.floorHeight.top} onChange={(v) => setHeight("top", v)} />
             </Row>
+            <Row label="지하층" hint="지하부터 운행하는 호기의 지하 구간 기본값" unit="m">
+              <Dec
+                value={params.hc.floorHeight.basement ?? params.hc.floorHeight.first}
+                onChange={(v) => setHeight("basement", v)}
+              />
+            </Row>
             <Row label="연장" hint="최상층 위 여유 — 동과 무관한 표준값" unit="m">
               <Dec
                 value={params.hc.extendHeight}
