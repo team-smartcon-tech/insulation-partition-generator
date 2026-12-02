@@ -25,7 +25,12 @@
 import type ExcelJS from "exceljs";
 import type { BuildingFrameProfile, RentalSpan, TcRentalPlan } from "./types";
 import { parseYmd } from "./engine/dates";
-import { resolveHoistHeight, resolveOperation } from "./engine/profile";
+import {
+  hoistRangeLabel,
+  hoistSettingOf,
+  resolveHoistHeight,
+  resolveOperation,
+} from "./engine/profile";
 import { budgetCycleOf, budgetRoofFloors } from "./engine/budgetStandard";
 import {
   cloneRows,
@@ -177,10 +182,15 @@ interface HcLine {
   no: number;
   building: BuildingFrameProfile;
   months: string[];
-  /** 동별 층고에서 나온 설치높이 — 화면(② 호기 배정)과 같은 계산을 쓴다 */
+  /** 호기별 운행 구간·층고에서 나온 설치높이 — 화면(② 호기 배정)과 같은 계산을 쓴다 */
   height: ReturnType<typeof resolveHoistHeight>;
-  /** 운용 형태 — 층수로 갈린다(20층 이하 저속싱글 / 21층 이상 중속싱글) */
+  /** 운용 형태 — 그 호기의 최상 운행층으로 갈린다(20층 이하 저속싱글 / 21층 이상 중속싱글) */
   operation: string;
+  /**
+   * 이 호기가 올라가는 지상 층수(= 최상 운행층). 보통은 동의 지상층수와 같지만,
+   * 중간층에서 끝나는 호기는 그보다 작다 — 양식의 "층수" 칸에는 이 값을 쓴다.
+   */
+  floors: number;
 }
 
 /** 시작 달부터 count 개월 (YYYY-MM) */
@@ -357,7 +367,7 @@ function fillPlacement(ws: ExcelJS.Worksheet, plan: TcRentalPlan, lines: HcLine[
     const r = first + i;
     ws.getCell(`I${r}`).value = ln.building.name;
     ws.getCell(`J${r}`).value = null; // 코어(라인)는 현장 기입
-    ws.getCell(`K${r}`).value = ln.building.aboveFloors;
+    ws.getCell(`K${r}`).value = ln.floors;
     ws.getCell(`L${r}`).value = `${ln.operation}
 인버터방식`;
     ws.getCell(`M${r}`).value = 1;
@@ -401,7 +411,7 @@ function fillElevation(ws: ExcelJS.Worksheet, lines: HcLine[]) {
         }
         return;
       }
-      const above = ln.building.aboveFloors;
+      const above = ln.floors;
       const h = ln.height;
       ws.getCell(`${label}${headRow}`).value = `□ ${ln.building.name} (${above}층)`;
 
@@ -422,7 +432,9 @@ function fillElevation(ws: ExcelJS.Worksheet, lines: HcLine[]) {
           topBand ? round2(topBand.height * topBand.count) : null,
         ],
         [
-          middle.length > 0 ? `기준층(${middle[0].from}~${middle[middle.length - 1].to}층) ` : "기준층",
+          middle.length > 0
+            ? `기준층(${hoistRangeLabel(middle[0].from, middle[middle.length - 1].to)}) `
+            : "기준층",
           middleText,
           middleFormula ? { formula: middleFormula } : null,
         ],
@@ -766,7 +778,7 @@ function fillCalc(
     ws.getCell(`A${r}`).value = b.name;
     fitColumn(ws, "A", b.name);
     ws.getCell(`B${r}`).value = null; // 라인(세대)은 현장 기입
-    ws.getCell(`C${r}`).value = b.aboveFloors;
+    ws.getCell(`C${r}`).value = ln.floors;
     ws.getCell(`D${r}`).value = { formula: `+C${r}-5` };
     ws.getCell(`E${r}`).value = 1;
     ws.getCell(`F${r}`).value = budgetRoofFloors(b, budgetCycleOf(plan.params));
@@ -782,7 +794,7 @@ function fillCalc(
 
     const e = L.etcFirst + i;
     ws.getCell(`A${e}`).value = b.name;
-    ws.getCell(`C${e}`).value = b.aboveFloors;
+    ws.getCell(`C${e}`).value = ln.floors;
     ws.getCell(`D${e}`).value = { formula: `+C${e}-5` };
     ws.getCell(`E${e}`).value = 1;
     ws.getCell(`F${e}`).value = budgetRoofFloors(b, budgetCycleOf(plan.params));
@@ -975,12 +987,16 @@ export async function generateHcOrderForm({ plan, spans }: HcOrderInput): Promis
     for (const id of s.buildingIds) {
       const b = byId.get(id);
       if (!b) continue;
+      // 규격·층고는 호기별이다 — 같은 동의 두 대가 운행 구간이 다를 수 있다
+      const setting = hoistSettingOf(plan.assignments, s.unitId, b.id);
+      const height = resolveHoistHeight(b, plan.params, setting);
       lines.push({
         no: s.no,
         building: b,
         months: monthsFrom(s.mobilizeStart, Math.max(1, s.rentalMonths)),
-        height: resolveHoistHeight(b, plan.params),
-        operation: resolveOperation(b, plan.params),
+        height,
+        operation: resolveOperation(b, plan.params, setting),
+        floors: height.topFloor,
       });
     }
   }
