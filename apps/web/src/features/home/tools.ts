@@ -134,7 +134,7 @@ export const TOOLS: ToolDef[] = [
     icon: ClipboardCheck,
     status: "available",
     tags: ["검측", "전자서명", "감리"],
-    thumbnail: "/brand/logo-inspection.svg",
+    thumbnail: "/brand/logo-inspection.png",
     logo: "/brand/mark-inspection.svg",
     sortLast: true,
     author: "김은상 · PI팀",
