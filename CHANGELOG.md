@@ -12,7 +12,7 @@ insulation-partition-generator(표시명 **단열 Layout** 런처)의 **제품**
 
 ### 변경 — 홈: 검측요청서 카드 그림을 새 로고로 (2026-12-03)
 
-- 홈의 「검측요청서」 카드 그림을 IR 마크 + 「검측요청서」 글자 로고로 바꿨다. 바탕이 투명한 PNG(`/brand/logo-inspection.png`)라 카드 패널 색이 그대로 비친다. 도구 화면 왼쪽 위의 작은 마크(`mark-inspection.svg`)는 그대로다.
+- 홈의 「검측요청서」 카드 그림을 IR 마크 + 「검측 Request」 글자 로고로 바꿨다(글자 짜임은 Smart Gantt 카드와 같다 — 굵은 이름 · 가는 영문 · 주황 짧은 줄 · 설명). 바탕이 투명한 PNG(`/brand/logo-inspection.png`)라 카드 패널 색이 그대로 비친다. 도구 화면 왼쪽 위의 작은 마크(`mark-inspection.svg`)는 그대로다.
 
 ### 변경 — TC/HOIST 발주의뢰서: 호이스트 규격·층고를 호기별로, 되돌리기(Ctrl+Z), 옥탑 기간 끌기 (2026-12-02)
 
